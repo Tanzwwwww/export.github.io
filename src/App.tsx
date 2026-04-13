@@ -1,6 +1,8 @@
 import { useMemo, useState, useEffect } from 'react'
 import { bitable, FieldType } from '@lark-base-open/js-sdk'
 
+type SelectOption = { label: string; value: string }
+
 async function getActiveTable() {
   return await bitable.base.getActiveTable()
 }
@@ -36,6 +38,15 @@ async function getFieldName(table: any, fieldId: string) {
   return fieldId
 }
 
+async function getFieldOptions(table: any, view?: any): Promise<SelectOption[]> {
+  const fieldIds: string[] = await getFieldIds(table, view)
+  const options: SelectOption[] = []
+  for (const fieldId of fieldIds) {
+    options.push({ label: await getFieldName(table, fieldId), value: fieldId })
+  }
+  return options
+}
+
 function normalize(val: any): any {
   if (val === undefined || val === null) return ''
   if (Array.isArray(val)) return val.map(v => normalize(v)).join(',')
@@ -48,6 +59,37 @@ function normalize(val: any): any {
     }
   }
   return val
+}
+
+async function groupRecordIdsByFieldChange(recordIds: string[], fieldObjMap: Map<string, any>, autoPageBreakFieldId?: string): Promise<string[][]> {
+  if (!recordIds.length) return [[]]
+  if (!autoPageBreakFieldId) return [recordIds]
+  const breakField = fieldObjMap.get(autoPageBreakFieldId)
+  if (!breakField) return [recordIds]
+
+  const groups: string[][] = []
+  let currentGroup: string[] = []
+  let previousValue: string | null = null
+
+  for (let i = 0; i < recordIds.length; i++) {
+    const recordId = recordIds[i]
+    let currentValue = ''
+    try {
+      const text = await breakField.getCellString(recordId)
+      currentValue = String(text ?? '')
+    } catch {}
+
+    if (i > 0 && currentValue !== previousValue && currentGroup.length) {
+      groups.push(currentGroup)
+      currentGroup = []
+    }
+
+    currentGroup.push(recordId)
+    previousValue = currentValue
+  }
+
+  if (currentGroup.length) groups.push(currentGroup)
+  return groups
 }
 
 async function exportExcel(filename: string, onStatus?: (msg: string) => void, onProgress?: (done: number, total: number) => void, tableId?: string, viewId?: string, insertImages?: boolean) {
@@ -376,7 +418,7 @@ async function loadDocx(): Promise<any> {
   return (globalThis as any).docx
 }
 
-async function exportWord(filename: string, onStatus?: (msg: string) => void, onProgress?: (done: number, total: number) => void, tableId?: string, viewId?: string, insertImages?: boolean, pageOrientation?: 'portrait' | 'landscape', showIndex?: boolean) {
+async function exportWord(filename: string, onStatus?: (msg: string) => void, onProgress?: (done: number, total: number) => void, tableId?: string, viewId?: string, insertImages?: boolean, pageOrientation?: 'portrait' | 'landscape', showIndex?: boolean, autoPageBreakFieldId?: string) {
   let table: any
   if (tableId) {
     table = await bitable.base.getTableById(tableId)
@@ -415,6 +457,8 @@ async function exportWord(filename: string, onStatus?: (msg: string) => void, on
   }
   const attachMeta = await table.getFieldMetaListByType(FieldType.Attachment)
   const attachmentFieldIds = new Set<string>((attachMeta || []).map((m: any) => m.id))
+  if (autoPageBreakFieldId) onStatus?.('分析自动分页')
+  const recordGroups = await groupRecordIdsByFieldChange(recordIds, fieldObjMap, autoPageBreakFieldId)
   onStatus?.('加载 Word 库')
   const docx = await loadDocx()
   if (docx) {
@@ -455,116 +499,121 @@ async function exportWord(filename: string, onStatus?: (msg: string) => void, on
       const adjust = 100 - sumPerc
       colPercents[colPercents.length - 1] += adjust
     }
-    const rows: any[] = []
-  rows.push(new docx.TableRow({
-    children: displayFids.map((fid, i) => new docx.TableCell({
-      width: { size: colPercents[i], type: docx.WidthType.PERCENTAGE },
-      children: [new docx.Paragraph({
-        alignment: docx.AlignmentType.CENTER,
-        children: [new docx.TextRun({ text: fid === '__INDEX__' ? '序号' : String(fieldNameMap.get(fid) || fid), bold: true, size: 24, font: 'Microsoft YaHei' })]
-      })]
-    }))
-  }))
-    for (let r = 0; r < recordIds.length; r++) {
-      const rid = recordIds[r]
-    const cells = await Promise.all(displayFids.map(async (fid, i) => {
-      const children: any[] = []
-      if (fid === '__INDEX__') {
-        const textVal = String(r + 1)
-        children.push(new docx.Paragraph({ alignment: docx.AlignmentType.CENTER, children: [new docx.TextRun({ text: textVal, size: 24, font: 'Microsoft YaHei' })] }))
-      } else {
-        let textVal = ''
-        try {
-          const s = await fieldObjMap.get(fid).getCellString(rid)
-          textVal = String(s ?? '')
-        } catch {
-          textVal = ''
-        }
-        if (insertImages && attachmentFieldIds.has(fid)) {
-          textVal = ''
-        }
-        if (textVal) children.push(new docx.Paragraph({ children: [new docx.TextRun({ text: textVal, size: 24, font: 'Microsoft YaHei' })] }))
-        if (insertImages && attachmentFieldIds.has(fid)) {
-          try {
-            const val = await fieldObjMap.get(fid).getValue(rid)
-            const arr = Array.isArray(val) ? val : (val ? [val] : [])
-            const tokens = arr.map(a => a?.token).filter(Boolean) as string[]
-            if (tokens.length) {
-              const urls = await table.getCellAttachmentUrls(tokens, fid, rid)
-              const tasks = (urls || []).map(async (url: string | undefined, idx: number) => {
-                const fileName = String(arr[idx]?.name || '未知文件')
-                if (!url) return { type: 'text', content: fileName } as const
-                const res = await fetch(url)
-                const blob = await res.blob()
-                if (!blob.type.startsWith('image/')) return { type: 'text', content: fileName } as const
-                const buf = await blob.arrayBuffer()
-                const data = new Uint8Array(buf)
-                let iw = 1, ih = 1
-                try {
-                  const bmp = await (globalThis as any).createImageBitmap ? await createImageBitmap(blob) : null
-                  if (bmp) { iw = bmp.width || 1; ih = bmp.height || 1; bmp.close?.() }
-                } catch {
-                  const dataUrlForSize = await new Promise<string>((resolve, reject) => {
-                    const fr = new FileReader()
-                    fr.onload = () => resolve(String(fr.result))
-                    fr.onerror = reject
-                    fr.readAsDataURL(blob)
-                  })
-                  await new Promise<void>((resolve) => {
-                    const img = new Image()
-                    img.onload = () => { iw = img.naturalWidth || 1; ih = img.naturalHeight || 1; resolve() }
-                    img.src = dataUrlForSize
-                  })
-                }
-                const pagePx = pageOrientation === 'landscape' ? 1120 : 794
-                const innerPx = pagePx - 192
-                const colMaxW = Math.max(180, Math.floor(innerPx * colPercents[i] / 100) - 12)
-                const maxW = Math.max(240, colMaxW)
-                const maxH = 400
-                const minW = 300
-                const minH = 225
-                const ratioMax = Math.min(maxW / iw, maxH / ih)
-                const ratioMin = Math.max(minW / iw, minH / ih)
-                const ratio = Math.min(Math.max(ratioMin, 0), ratioMax)
-                return { type: 'image', data, w: Math.max(1, Math.floor(iw * ratio)), h: Math.max(1, Math.floor(ih * ratio)) } as const
-              })
-              const sizeTasks = tasks.length <= 4 ? 4 : tasks.length <= 12 ? 3 : 2
-              const results: Array<{ type: 'text'; content: string } | { type: 'image'; data: Uint8Array; w: number; h: number }> = []
-              for (let k = 0; k < tasks.length; k += sizeTasks) {
-                const part = await Promise.all(tasks.slice(k, k + sizeTasks))
-                for (const it of part) if (it) results.push(it)
-              }
-              for (const res of results) {
-                if (res.type === 'text') {
-                  children.push(new docx.Paragraph({ children: [new docx.TextRun({ text: res.content, size: 24, font: 'Microsoft YaHei' })] }))
-                } else {
-                  children.push(new docx.Paragraph({ children: [new docx.ImageRun({ data: res.data, transformation: { width: res.w, height: res.h } })] }))
-                }
-              }
-            }
-          } catch {}
-        }
-      }
-      return new docx.TableCell({
+    const createHeaderRow = () => new docx.TableRow({
+      children: displayFids.map((fid, i) => new docx.TableCell({
         width: { size: colPercents[i], type: docx.WidthType.PERCENTAGE },
-        children
-      })
-    }))
-      rows.push(new docx.TableRow({ children: cells }))
-      if ((r + 1) % 10 === 0 || r === recordIds.length - 1) {
-        onProgress?.(r + 1, recordIds.length)
-        onStatus?.(`写入 ${r + 1}/${recordIds.length}`)
+        children: [new docx.Paragraph({
+          alignment: docx.AlignmentType.CENTER,
+          children: [new docx.TextRun({ text: fid === '__INDEX__' ? '序号' : String(fieldNameMap.get(fid) || fid), bold: true, size: 24, font: 'Microsoft YaHei' })]
+        })]
+      }))
+    })
+    const sections: any[] = []
+    let recordIndex = 0
+    for (const groupRecordIds of recordGroups) {
+      const rows: any[] = [createHeaderRow()]
+      for (const rid of groupRecordIds) {
+        recordIndex += 1
+        const cells = await Promise.all(displayFids.map(async (fid, i) => {
+          const children: any[] = []
+          if (fid === '__INDEX__') {
+            const textVal = String(recordIndex)
+            children.push(new docx.Paragraph({ alignment: docx.AlignmentType.CENTER, children: [new docx.TextRun({ text: textVal, size: 24, font: 'Microsoft YaHei' })] }))
+          } else {
+            let textVal = ''
+            try {
+              const s = await fieldObjMap.get(fid).getCellString(rid)
+              textVal = String(s ?? '')
+            } catch {
+              textVal = ''
+            }
+            if (insertImages && attachmentFieldIds.has(fid)) {
+              textVal = ''
+            }
+            if (textVal) children.push(new docx.Paragraph({ children: [new docx.TextRun({ text: textVal, size: 24, font: 'Microsoft YaHei' })] }))
+            if (insertImages && attachmentFieldIds.has(fid)) {
+              try {
+                const val = await fieldObjMap.get(fid).getValue(rid)
+                const arr = Array.isArray(val) ? val : (val ? [val] : [])
+                const tokens = arr.map(a => a?.token).filter(Boolean) as string[]
+                if (tokens.length) {
+                  const urls = await table.getCellAttachmentUrls(tokens, fid, rid)
+                  const tasks = (urls || []).map(async (url: string | undefined, idx: number) => {
+                    const fileName = String(arr[idx]?.name || '未知文件')
+                    if (!url) return { type: 'text', content: fileName } as const
+                    const res = await fetch(url)
+                    const blob = await res.blob()
+                    if (!blob.type.startsWith('image/')) return { type: 'text', content: fileName } as const
+                    const buf = await blob.arrayBuffer()
+                    const data = new Uint8Array(buf)
+                    let iw = 1, ih = 1
+                    try {
+                      const bmp = await (globalThis as any).createImageBitmap ? await createImageBitmap(blob) : null
+                      if (bmp) { iw = bmp.width || 1; ih = bmp.height || 1; bmp.close?.() }
+                    } catch {
+                      const dataUrlForSize = await new Promise<string>((resolve, reject) => {
+                        const fr = new FileReader()
+                        fr.onload = () => resolve(String(fr.result))
+                        fr.onerror = reject
+                        fr.readAsDataURL(blob)
+                      })
+                      await new Promise<void>((resolve) => {
+                        const img = new Image()
+                        img.onload = () => { iw = img.naturalWidth || 1; ih = img.naturalHeight || 1; resolve() }
+                        img.src = dataUrlForSize
+                      })
+                    }
+                    const pagePx = pageOrientation === 'landscape' ? 1120 : 794
+                    const innerPx = pagePx - 192
+                    const colMaxW = Math.max(180, Math.floor(innerPx * colPercents[i] / 100) - 12)
+                    const maxW = Math.max(240, colMaxW)
+                    const maxH = 400
+                    const minW = 300
+                    const minH = 225
+                    const ratioMax = Math.min(maxW / iw, maxH / ih)
+                    const ratioMin = Math.max(minW / iw, minH / ih)
+                    const ratio = Math.min(Math.max(ratioMin, 0), ratioMax)
+                    return { type: 'image', data, w: Math.max(1, Math.floor(iw * ratio)), h: Math.max(1, Math.floor(ih * ratio)) } as const
+                  })
+                  const sizeTasks = tasks.length <= 4 ? 4 : tasks.length <= 12 ? 3 : 2
+                  const results: Array<{ type: 'text'; content: string } | { type: 'image'; data: Uint8Array; w: number; h: number }> = []
+                  for (let k = 0; k < tasks.length; k += sizeTasks) {
+                    const part = await Promise.all(tasks.slice(k, k + sizeTasks))
+                    for (const it of part) if (it) results.push(it)
+                  }
+                  for (const res of results) {
+                    if (res.type === 'text') {
+                      children.push(new docx.Paragraph({ children: [new docx.TextRun({ text: res.content, size: 24, font: 'Microsoft YaHei' })] }))
+                    } else {
+                      children.push(new docx.Paragraph({ children: [new docx.ImageRun({ data: res.data, transformation: { width: res.w, height: res.h } })] }))
+                    }
+                  }
+                }
+              } catch {}
+            }
+          }
+          return new docx.TableCell({
+            width: { size: colPercents[i], type: docx.WidthType.PERCENTAGE },
+            children
+          })
+        }))
+        rows.push(new docx.TableRow({ children: cells }))
+        if ((recordIndex % 10) === 0 || recordIndex === recordIds.length) {
+          onProgress?.(recordIndex, recordIds.length)
+          onStatus?.(`写入 ${recordIndex}/${recordIds.length}`)
+        }
       }
-    }
-    const doc = new docx.Document({
-      sections: [{
+      sections.push({
         properties: {
           page: {
             size: { orientation: pageOrientation === 'landscape' ? docx.PageOrientation.LANDSCAPE : docx.PageOrientation.PORTRAIT }
           }
         },
         children: [new docx.Table({ rows })]
-      }]
+      })
+    }
+    const doc = new docx.Document({
+      sections
     })
     const safe = filename && filename.trim().length ? filename.trim() : '导出.docx'
     const finalName = safe.endsWith('.docx') ? safe : `${safe}.docx`
@@ -585,27 +634,36 @@ async function exportWord(filename: string, onStatus?: (msg: string) => void, on
   function esc(s: string) {
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   }
-  let html = '<!doctype html><html><head><meta charset="utf-8"><style>table{border-collapse:collapse;width:100%}th,td{border:1px solid #000;padding:4px;font-size:12pt;font-family:\"Noto Sans SC\",\"Microsoft YaHei\",sans-serif;}th{text-align:center;font-weight:bold}</style></head><body><table>'
+  let html = '<!doctype html><html><head><meta charset="utf-8"><style>table{border-collapse:collapse;width:100%}th,td{border:1px solid #000;padding:4px;font-size:12pt;font-family:\"Noto Sans SC\",\"Microsoft YaHei\",sans-serif;}th{text-align:center;font-weight:bold}</style></head><body>'
   const displayFidsHtml: string[] = (showIndex === false) ? fieldIds : ['__INDEX__', ...fieldIds]
-  html += '<tr>' + displayFidsHtml.map(fid => `<th>${esc(fid === '__INDEX__' ? '序号' : String(fieldNameMap.get(fid) || fid))}</th>`).join('') + '</tr>'
-  for (let r = 0; r < recordIds.length; r++) {
-    const rid = recordIds[r]
-    const cells = await Promise.all(displayFidsHtml.map(async fid => {
-      if (fid === '__INDEX__') return `<td style="text-align:center">${esc(String(r + 1))}</td>`
-      try {
-        const s = await fieldObjMap.get(fid).getCellString(rid)
-        return `<td>${esc(String(s ?? ''))}</td>`
-      } catch {
-        return '<td></td>'
+  let recordIndexHtml = 0
+  for (let groupIndex = 0; groupIndex < recordGroups.length; groupIndex++) {
+    const groupRecordIds = recordGroups[groupIndex]
+    html += '<table>'
+    html += '<tr>' + displayFidsHtml.map(fid => `<th>${esc(fid === '__INDEX__' ? '序号' : String(fieldNameMap.get(fid) || fid))}</th>`).join('') + '</tr>'
+    for (const rid of groupRecordIds) {
+      recordIndexHtml += 1
+      const cells = await Promise.all(displayFidsHtml.map(async fid => {
+        if (fid === '__INDEX__') return `<td style="text-align:center">${esc(String(recordIndexHtml))}</td>`
+        try {
+          const s = await fieldObjMap.get(fid).getCellString(rid)
+          return `<td>${esc(String(s ?? ''))}</td>`
+        } catch {
+          return '<td></td>'
+        }
+      }))
+      html += `<tr>${cells.join('')}</tr>`
+      if ((recordIndexHtml % 10) === 0 || recordIndexHtml === recordIds.length) {
+        onProgress?.(recordIndexHtml, recordIds.length)
+        onStatus?.(`写入 ${recordIndexHtml}/${recordIds.length}`)
       }
-    }))
-    html += `<tr>${cells.join('')}</tr>`
-    if ((r + 1) % 10 === 0 || r === recordIds.length - 1) {
-      onProgress?.(r + 1, recordIds.length)
-      onStatus?.(`写入 ${r + 1}/${recordIds.length}`)
+    }
+    html += '</table>'
+    if (groupIndex < recordGroups.length - 1) {
+      html += '<div style="page-break-before:always"></div>'
     }
   }
-  html += '</table></body></html>'
+  html += '</body></html>'
   const safe = filename && filename.trim().length ? filename.trim() : '导出.docx'
   const finalName = safe.endsWith('.docx') ? safe : `${safe}.docx`
   const blob = htmlDocx.asBlob(html, { orientation: pageOrientation === 'landscape' ? 'landscape' : 'portrait' })
@@ -675,7 +733,7 @@ async function loadJsPDF(): Promise<any> {
   return jspdf
 }
 
-async function exportPDF(filename: string, onStatus?: (msg: string) => void, onProgress?: (done: number, total: number) => void, tableId?: string, viewId?: string, insertImages?: boolean, pageOrientation?: 'portrait' | 'landscape', showIndex?: boolean, showPageNumber?: boolean) {
+async function exportPDF(filename: string, onStatus?: (msg: string) => void, onProgress?: (done: number, total: number) => void, tableId?: string, viewId?: string, insertImages?: boolean, pageOrientation?: 'portrait' | 'landscape', showIndex?: boolean, showPageNumber?: boolean, autoPageBreakFieldId?: string) {
   let table: any
   if (tableId) {
     table = await bitable.base.getTableById(tableId)
@@ -714,6 +772,13 @@ async function exportPDF(filename: string, onStatus?: (msg: string) => void, onP
   }
   const attachMeta = await table.getFieldMetaListByType(FieldType.Attachment)
   const attachmentFieldIds = new Set<string>((attachMeta || []).map((m: any) => m.id))
+  if (autoPageBreakFieldId) onStatus?.('分析自动分页')
+  const recordGroups = await groupRecordIdsByFieldChange(recordIds, fieldObjMap, autoPageBreakFieldId)
+  const manualBreakRecordIds = new Set<string>()
+  for (let i = 1; i < recordGroups.length; i++) {
+    const firstRecordId = recordGroups[i][0]
+    if (firstRecordId) manualBreakRecordIds.add(firstRecordId)
+  }
   onStatus?.('加载 PDF 库')
   const jspdf = await loadJsPDF()
   if (!jspdf || !jspdf.jsPDF) throw new Error('jsPDF 未找到')
@@ -880,9 +945,16 @@ async function exportPDF(filename: string, onStatus?: (msg: string) => void, onP
     }
     y += headerH
   }
+  let pageHasRows = false
   drawHeader()
   for (let r = 0; r < recordIds.length; r++) {
     const rid = recordIds[r]
+    if (r > 0 && manualBreakRecordIds.has(rid) && pageHasRows) {
+      doc.addPage()
+      y = margin
+      drawHeader()
+      pageHasRows = false
+    }
     const texts: string[] = await Promise.all(displayFids.map(async fid => {
       if (fid === '__INDEX__') return String(r + 1)
       try {
@@ -1001,6 +1073,7 @@ async function exportPDF(filename: string, onStatus?: (msg: string) => void, onP
       doc.addPage()
       y = margin
       drawHeader()
+      pageHasRows = false
     }
     for (let i = 0; i < displayFids.length; i++) {
       const x = colX(i)
@@ -1019,6 +1092,7 @@ async function exportPDF(filename: string, onStatus?: (msg: string) => void, onP
       }
     }
     y += rowH
+    pageHasRows = true
     if ((r + 1) % 10 === 0 || r === recordIds.length - 1) {
       onProgress?.(r + 1, recordIds.length)
       onStatus?.(`写入 ${r + 1}/${recordIds.length}`)
@@ -1047,8 +1121,9 @@ export default function App() {
   const [exporting, setExporting] = useState(false)
   const [status, setStatus] = useState('')
   const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 })
-  const [tables, setTables] = useState<{ label: string; value: string }[]>([])
-  const [views, setViews] = useState<{ label: string; value: string }[]>([])
+  const [tables, setTables] = useState<SelectOption[]>([])
+  const [views, setViews] = useState<SelectOption[]>([])
+  const [pageBreakFields, setPageBreakFields] = useState<SelectOption[]>([])
   const [tableId, setTableId] = useState<string>()
   const [viewId, setViewId] = useState<string>()
   const [format, setFormat] = useState<'xlsx' | 'docx' | 'pdf'>('xlsx')
@@ -1056,6 +1131,7 @@ export default function App() {
   const [pageOrientation, setPageOrientation] = useState<'portrait' | 'landscape'>('portrait')
   const [showIndex, setShowIndex] = useState<boolean>(true)
   const [showPageNumber, setShowPageNumber] = useState<boolean>(true)
+  const [autoPageBreakFieldId, setAutoPageBreakFieldId] = useState('')
   const [startTs, setStartTs] = useState<number | null>(null)
   const disabled = useMemo(() => !name.trim().length, [name])
   const percent = useMemo(() => (progress.total ? Math.round((progress.done * 100) / progress.total) : 0), [progress])
@@ -1070,9 +1146,9 @@ export default function App() {
       if (format === 'xlsx') {
         await exportExcel(name, (msg: string) => setStatus(msg), (d: number, t: number) => { setProgress({ done: d, total: t }); setStartTs(s => s ?? Date.now()) }, tableId, viewId, insertImages)
       } else if (format === 'docx') {
-        await exportWord(name, (msg: string) => setStatus(msg), (d: number, t: number) => { setProgress({ done: d, total: t }); setStartTs(s => s ?? Date.now()) }, tableId, viewId, insertImages, pageOrientation, showIndex)
+        await exportWord(name, (msg: string) => setStatus(msg), (d: number, t: number) => { setProgress({ done: d, total: t }); setStartTs(s => s ?? Date.now()) }, tableId, viewId, insertImages, pageOrientation, showIndex, autoPageBreakFieldId || undefined)
       } else {
-        await exportPDF(name, (msg: string) => setStatus(msg), (d: number, t: number) => { setProgress({ done: d, total: t }); setStartTs(s => s ?? Date.now()) }, tableId, viewId, insertImages, pageOrientation, showIndex, showPageNumber)
+        await exportPDF(name, (msg: string) => setStatus(msg), (d: number, t: number) => { setProgress({ done: d, total: t }); setStartTs(s => s ?? Date.now()) }, tableId, viewId, insertImages, pageOrientation, showIndex, showPageNumber, autoPageBreakFieldId || undefined)
       }
       setStatus('导出完成')
     } catch (e: any) {
@@ -1114,6 +1190,33 @@ export default function App() {
     }
     loadViews()
   }, [tableId])
+  useEffect(() => {
+    let alive = true
+    const loadPageBreakFields = async () => {
+      if (!tableId) {
+        if (!alive) return
+        setPageBreakFields([])
+        setAutoPageBreakFieldId('')
+        return
+      }
+      const table = await bitable.base.getTableById(tableId)
+      let view: any = null
+      if (viewId) {
+        try {
+          const vlist = await table.getViewList()
+          view = (vlist || []).find((v: any) => v.id === viewId) || null
+        } catch {}
+      }
+      const options = await getFieldOptions(table, view || undefined)
+      if (!alive) return
+      setPageBreakFields(options)
+      setAutoPageBreakFieldId(prev => (prev && options.some(o => o.value === prev)) ? prev : '')
+    }
+    loadPageBreakFields()
+    return () => {
+      alive = false
+    }
+  }, [tableId, viewId])
   useEffect(() => {
     if (nameDirty) return
     const tName = tables.find(o => o.value === tableId)?.label
@@ -1198,6 +1301,15 @@ export default function App() {
                 <input type="radio" checked={showPageNumber === false} onChange={() => setShowPageNumber(false)} /> 否
               </label>
             </div>
+          </div>
+        ) : null}
+        {(format === 'docx' || format === 'pdf') ? (
+          <div className="field">
+            <label className="label">自动分页</label>
+            <select className="select" value={autoPageBreakFieldId} onChange={e => setAutoPageBreakFieldId(e.target.value)}>
+              <option value="">不启用</option>
+              {pageBreakFields.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
           </div>
         ) : null}
         <button className="btn btn-primary" onClick={onExport} disabled={disabled || exporting}>导出</button>
