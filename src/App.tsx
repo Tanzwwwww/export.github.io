@@ -61,6 +61,39 @@ function normalize(val: any): any {
   return val
 }
 
+type AttachmentLikeItem = { token: string; name: string }
+
+function extractAttachmentLikeItems(value: any): AttachmentLikeItem[] {
+  const items: AttachmentLikeItem[] = []
+  const seen = new Set<string>()
+
+  function visit(node: any) {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item)
+      return
+    }
+    if (typeof node !== 'object') return
+
+    const token = typeof node.token === 'string' ? node.token : ''
+    if (token) {
+      const name = typeof node.name === 'string' ? node.name : ''
+      const key = `${token}::${name}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        items.push({ token, name })
+      }
+    }
+
+    for (const value of Object.values(node)) {
+      if (value && typeof value === 'object') visit(value)
+    }
+  }
+
+  visit(value)
+  return items
+}
+
 async function groupRecordIdsByFieldChange(recordIds: string[], fieldObjMap: Map<string, any>, autoPageBreakFieldId?: string): Promise<string[][]> {
   if (!recordIds.length) return [[]]
   if (!autoPageBreakFieldId) return [recordIds]
@@ -90,6 +123,17 @@ async function groupRecordIdsByFieldChange(recordIds: string[], fieldObjMap: Map
 
   if (currentGroup.length) groups.push(currentGroup)
   return groups
+}
+
+async function getCellAttachmentLikeItems(fieldObjMap: Map<string, any>, fieldId: string, recordId: string): Promise<AttachmentLikeItem[]> {
+  const field = fieldObjMap.get(fieldId)
+  if (!field || typeof field.getValue !== 'function') return []
+  try {
+    const value = await field.getValue(recordId)
+    return extractAttachmentLikeItems(value)
+  } catch {
+    return []
+  }
 }
 
 async function exportExcel(filename: string, onStatus?: (msg: string) => void, onProgress?: (done: number, total: number) => void, tableId?: string, viewId?: string, insertImages?: boolean) {
@@ -527,15 +571,16 @@ async function exportWord(filename: string, onStatus?: (msg: string) => void, on
             } catch {
               textVal = ''
             }
-            if (insertImages && attachmentFieldIds.has(fid)) {
+            const attachmentItems = insertImages ? await getCellAttachmentLikeItems(fieldObjMap, fid, rid) : []
+            const shouldRenderImages = insertImages && attachmentItems.length > 0
+            if (shouldRenderImages) {
               textVal = ''
             }
             if (textVal) children.push(new docx.Paragraph({ children: [new docx.TextRun({ text: textVal, size: 24, font: 'Microsoft YaHei' })] }))
-            if (insertImages && attachmentFieldIds.has(fid)) {
+            if (shouldRenderImages) {
               try {
-                const val = await fieldObjMap.get(fid).getValue(rid)
-                const arr = Array.isArray(val) ? val : (val ? [val] : [])
-                const tokens = arr.map(a => a?.token).filter(Boolean) as string[]
+                const arr = attachmentItems
+                const tokens = arr.map(a => a.token).filter(Boolean) as string[]
                 if (tokens.length) {
                   const urls = await table.getCellAttachmentUrls(tokens, fid, rid)
                   const tasks = (urls || []).map(async (url: string | undefined, idx: number) => {
@@ -643,9 +688,25 @@ async function exportWord(filename: string, onStatus?: (msg: string) => void, on
     html += '<tr>' + displayFidsHtml.map(fid => `<th>${esc(fid === '__INDEX__' ? '序号' : String(fieldNameMap.get(fid) || fid))}</th>`).join('') + '</tr>'
     for (const rid of groupRecordIds) {
       recordIndexHtml += 1
-      const cells = await Promise.all(displayFidsHtml.map(async fid => {
+    const cells = await Promise.all(displayFidsHtml.map(async fid => {
         if (fid === '__INDEX__') return `<td style="text-align:center">${esc(String(recordIndexHtml))}</td>`
         try {
+          const attachmentItems = insertImages ? await getCellAttachmentLikeItems(fieldObjMap, fid, rid) : []
+          if (insertImages && attachmentItems.length) {
+            const tokens = attachmentItems.map(a => a.token).filter(Boolean)
+            const urls = await table.getCellAttachmentUrls(tokens, fid, rid)
+            const imageHtml: string[] = []
+            for (let i = 0; i < urls.length; i++) {
+              const url = urls[i]
+              const name = attachmentItems[i]?.name || '图片'
+              if (url) {
+                imageHtml.push(`<div><img src="${esc(url)}" alt="${esc(name)}" style="max-width:220px;max-height:220px;display:block" /></div>`)
+              } else {
+                imageHtml.push(`<div>${esc(name)}</div>`)
+              }
+            }
+            if (imageHtml.length) return `<td>${imageHtml.join('')}</td>`
+          }
           const s = await fieldObjMap.get(fid).getCellString(rid)
           return `<td>${esc(String(s ?? ''))}</td>`
         } catch {
@@ -958,7 +1019,8 @@ async function exportPDF(filename: string, onStatus?: (msg: string) => void, onP
     const texts: string[] = await Promise.all(displayFids.map(async fid => {
       if (fid === '__INDEX__') return String(r + 1)
       try {
-        if (insertImages && attachmentFieldIds.has(fid)) return ''
+        const attachmentItems = insertImages ? await getCellAttachmentLikeItems(fieldObjMap, fid, rid) : []
+        if (insertImages && attachmentItems.length) return ''
         const s = await fieldObjMap.get(fid).getCellString(rid)
         return String(s ?? '')
       } catch {
@@ -998,12 +1060,12 @@ async function exportPDF(filename: string, onStatus?: (msg: string) => void, onP
       for (let i = 0; i < displayFids.length; i++) {
         const fid = displayFids[i]
         if (fid === '__INDEX__') continue
-        if (!attachmentFieldIds.has(fid)) continue
+        const attachmentItems = await getCellAttachmentLikeItems(fieldObjMap, fid, rid)
+        if (!attachmentItems.length && !attachmentFieldIds.has(fid)) continue
         tasks.push((async () => {
           try {
-            const val = await fieldObjMap.get(fid).getValue(rid)
-            const arr = Array.isArray(val) ? val : (val ? [val] : [])
-            const tokens = arr.map(a => a?.token).filter(Boolean) as string[]
+            const arr = attachmentItems
+            const tokens = arr.map(a => a.token).filter(Boolean) as string[]
             if (!tokens.length) return
             const urls = await table.getCellAttachmentUrls(tokens, fid, rid)
             const subtasks = (urls || []).map(async (url: string | undefined, idx: number) => {
