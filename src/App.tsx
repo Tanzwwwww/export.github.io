@@ -1180,6 +1180,7 @@ async function exportPDF(filename: string, onStatus?: (msg: string) => void, onP
 export default function App() {
   const [name, setName] = useState('')
   const [nameDirty, setNameDirty] = useState(false)
+  const [initializing, setInitializing] = useState(true)
   const [exporting, setExporting] = useState(false)
   const [status, setStatus] = useState('')
   const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 })
@@ -1221,21 +1222,33 @@ export default function App() {
   }
   useEffect(() => {
     const init = async () => {
-      const list = await bitable.base.getTableList()
-      const opts = await Promise.all(list.map(async t => ({ label: await t.getName(), value: t.id })))
-      setTables(opts)
-      let active: any = null
-      try { active = await bitable.base.getActiveTable() } catch {}
-      const defId = active?.id || opts[0]?.value
-      if (!defId) return
-      setTableId(defId)
-      const table = await bitable.base.getTableById(defId)
-      const vlist = await table.getViewList()
-      const vopts = await Promise.all(vlist.map(async v => ({ label: await v.getName(), value: v.id })))
-      setViews(vopts)
-      let aview: any = null
-      try { aview = await table.getActiveView() } catch {}
-      setViewId(aview?.id || vopts[0]?.value)
+      setInitializing(true)
+      setStatus('页面加载中...')
+      try {
+        const list = await bitable.base.getTableList()
+        const opts = await Promise.all(list.map(async t => ({ label: await t.getName(), value: t.id })))
+        setTables(opts)
+        let active: any = null
+        try { active = await bitable.base.getActiveTable() } catch {}
+        const defId = active?.id || opts[0]?.value
+        if (!defId) {
+          setStatus('暂无可用数据表')
+          return
+        }
+        setTableId(defId)
+        const table = await bitable.base.getTableById(defId)
+        const vlist = await table.getViewList()
+        const vopts = await Promise.all(vlist.map(async v => ({ label: await v.getName(), value: v.id })))
+        setViews(vopts)
+        let aview: any = null
+        try { aview = await table.getActiveView() } catch {}
+        setViewId(aview?.id || vopts[0]?.value)
+        setStatus('')
+      } catch (e: any) {
+        setStatus(`页面加载失败: ${e?.message || String(e)}`)
+      } finally {
+        setInitializing(false)
+      }
     }
     init()
   }, [])
@@ -1286,6 +1299,15 @@ export default function App() {
     const auto = tName && vName ? `${tName}-${vName}` : (tName || '')
     if (auto && auto !== name) setName(auto)
   }, [tableId, viewId, tables, views, nameDirty])
+  if (initializing) {
+    return (
+      <div className="plugin-container">
+        <div className="card">
+          <div className="status">状态：页面加载中...</div>
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="plugin-container">
       <div className="card">
