@@ -20,6 +20,12 @@ async function getFieldIds(table: any, view?: any) {
       return await view.getVisibleFieldIdList()
     }
   } catch {}
+  try {
+    const vlist = await table.getViewList()
+    if (vlist && vlist.length > 0) {
+      return await vlist[0].getVisibleFieldIdList()
+    }
+  } catch {}
   return await table.getFieldIdList()
 }
 
